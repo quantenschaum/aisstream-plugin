@@ -5,6 +5,7 @@ import os
 import select
 import socket
 import sys
+import traceback
 from math import copysign, cos, radians
 from time import monotonic, sleep
 
@@ -15,11 +16,15 @@ try:
 except:
     pass
 
-try:
-    from avnav_api import AVNApi
-except:
-    pass
+DEV = os.getenv("DEV", "").lower() in {"1", "true", "on", "yes"}
+log = print if DEV else lambda *a: None
 
+
+def exception(e):
+    log(e, traceback.format_exc())
+
+
+__version__ = "dev"
 SOURCE = "aisstream"
 API_WS = "apiws"
 API_KEY = "apikey"
@@ -46,7 +51,7 @@ CONFIG = [
 ]
 
 
-class Plugin(object):
+class Plugin:
     @classmethod
     def pluginInfo(cls):
         return {
@@ -59,7 +64,6 @@ class Plugin(object):
         self.api = api
         self.api.registerEditableParameters(CONFIG, self.changeParam)
         self.api.registerRestart(self.stop)
-        self.seq = 0
         self.saveAllConfig()
 
     def stop(self):
@@ -79,7 +83,6 @@ class Plugin(object):
             v = self.getConfigValue(cf.get("name"))
             d.update({cf.get("name"): v})
         self.api.saveConfigValues(d)
-        return
 
     def changeConfig(self, newValues):
         self.api.saveConfigValues(newValues)
@@ -102,29 +105,41 @@ class Plugin(object):
     def readValue(self, path):
         "prevents reading values that we self have calculated"
         a = self.api.getSingleValue(path, includeInfo=True)
-        # if a: print(path, a.value, a.source, a.priority / 10)
+        # if a: log(path, a.value, a.source, a.priority / 10)
         if a is not None and SOURCE not in a.source:
             return a.value
 
     def run(self):
+        sleep(1)
+        while not self.api.shouldStopMainThread():
+            try:
+                self.loop()
+            except Exception as x:
+                self.api.error(f"{x}")
+                self.api.setStatus("ERROR", f"{x}")
+                exception(x)
+                sleep(5)
+
+    def loop(self):
         import websocket
 
         self.api.log("started")
+        self.api.setStatus("STARTED", "starting")
         self.read_config()
-        self.api.setStatus("STARTED", "running")
         msg_count = 0
+        self.t_req = monotonic()
 
         while not self.api.shouldStopMainThread():
+            ws = websocket.WebSocket()
             try:
-                ws = websocket.WebSocket()
-                r = ws.connect(self.config[API_WS], timeout=10)
+                ws.connect(self.config[API_WS], timeout=5)
 
-                def request_msg():
+                def request_msg(ws):
                     if not self.config[API_KEY]:
-                        raise Exception("no API key")
+                        raise RuntimeError("no API key")
                     lat, lon = list(map(self.readValue, ["gps.lat", "gps.lon"]))
                     if lat is None or lon is None:
-                        raise Exception("no position")
+                        raise RuntimeError("no position")
                     dist = self.config[DISTANCE]
                     d = dist / 60
                     nw = lat + d, lon + d / cos(radians(lat))
@@ -143,12 +158,12 @@ class Plugin(object):
                         "NMEA", f"listening at ({lat:.5f},{lon:.5f}) {dist}nm"
                     )
 
-                request_msg()
+                request_msg(ws)
 
                 while not self.api.shouldStopMainThread():
                     try:
                         if monotonic() - self.t_req > 300:
-                            request_msg()
+                            request_msg(ws)
                         msg = ws.recv()
                         msg = json.loads(msg)
                         msg_count += 1
@@ -156,15 +171,9 @@ class Plugin(object):
                         if nmea:
                             for s in nmea:
                                 self.api.addNMEA(s, source=SOURCE, omitDecode=False)
-                            self.api.setStatus(
-                                "NMEA", f"processed {msg_count} messages"
-                            )
-                    except websocket.WebSocketTimeoutException as x:
+                            self.api.setStatus("NMEA", f"received {msg_count} messages")
+                    except websocket.WebSocketTimeoutException:
                         pass
-            except Exception as x:
-                print("ERROR", x)
-                sleep(10)
-                self.api.setStatus("ERROR", f"{x}")
             finally:
                 ws.close()
 
@@ -212,16 +221,13 @@ FIELDS = {
 def ais_encode(msg, seq=0):
     import pyais
 
-    # print(msg)
+    # log(msg)
     type = msg.get("MessageType")
     if not type:
         return
     rpt = msg["Message"].get(type)
     if not rpt:
         return
-
-    name = msg["MetaData"].get("ShipName")
-    mmsi = msg["MetaData"].get("MMSI")
 
     rpt.update(rpt.get("ReportA", {}))
     rpt.update(rpt.get("ReportB", {}))
@@ -246,21 +252,21 @@ def ais_encode(msg, seq=0):
         data["to_port"] = rpt["Dimension"]["C"]
         data["to_starboard"] = rpt["Dimension"]["D"]
 
-    # print(data)
+    # log(data)
 
     nmea = pyais.encode_dict(data, talker_id="AI", sentence_type="VDM", seq_id=seq)
-    # print(nmea)
+    # log(nmea)
 
-    #     print(type,mmsi,name)
+    #     log(type,mmsi,name)
     #     for k,v in rpt.items():
-    #       print(' ' if k in FIELDS.values() else '!',k,v)
-    #     print('data')
+    #       log(' ' if k in FIELDS.values() else '!',k,v)
+    #     log('data')
     #     for k,v in data.items():
-    #         print(' ',k,v)
+    #         log(' ',k,v)
     #
-    #     print(nmea)
-    #     # print(pyais.decode(nmea[0]))
-    #     print(100*'-')
+    #     log(nmea)
+    #     # log(pyais.decode(nmea[0]))
+    #     log(100*'-')
 
     return nmea
 
@@ -303,10 +309,10 @@ class TCPServer:
     def serve(self, data_to_send, received=lambda d: d):
         try:
             rx, tx, er = select.select([self.server], [], [self.server], 0)
-            # print("server", rx, tx, er)
+            # log("server", rx, tx, er)
             for so in rx:
-                conn, addr = so.accept()
-                print("accepted", conn, file=sys.stderr)
+                conn, _addr = so.accept()
+                log("accepted", conn, file=sys.stderr)
                 conn.setblocking(False)
                 self.conns.append(conn)
 
@@ -314,42 +320,41 @@ class TCPServer:
                 return
 
             rx, tx, er = select.select(self.conns, self.conns, self.conns, 0)
-            # print("connections", rx, tx, er)
+            # log("connections", rx, tx, er)
 
             if tx:
                 # data = self.send()
-                # print(data_to_send, file=sys.stderr)
+                # log(data_to_send, file=sys.stderr)
                 for co in tx:
                     try:
-                        # print("TX", co)
+                        # log("TX", co)
                         co.send(data_to_send.encode())
-                        # print(data, file=sys.stderr)
+                        # log(data, file=sys.stderr)
                     except Exception as x:
-                        print(x, co, file=sys.stderr)
+                        log(x, co, file=sys.stderr)
                         self.conns.remove(co)
 
             for co in rx:
                 try:
-                    # print("RX", co)
+                    # log("RX", co)
                     data = co.recv(4096).decode()
                     if data:
-                        # print(data, file=sys.stderr)
+                        # log(data, file=sys.stderr)
                         # self.receive(data)
                         received(data)
                 except Exception as x:
-                    print(x, co, file=sys.stderr)
+                    log(x, co, file=sys.stderr)
                     sleep(3)
                     self.conns.remove(co)
 
             for co in er:
-                print("ERROR", co, file=sys.stderr)
+                log("ERROR", co, file=sys.stderr)
                 sleep(3)
                 self.conns.remove(co)
 
         except Exception as x:
-            print(x, file=sys.stderr)
+            log(x, file=sys.stderr)
             raise
-            sleep(3)
 
 
 if __name__ == "__main__":
@@ -379,18 +384,20 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     while True:
+        ws = None
+        s = None
         try:
             ws = websocket.WebSocket()
-            ws.connect(args.wsocket, timeout=10)
+            ws.connect(args.wsocket, timeout=3)
 
             if args.udp:
-                print("broadcasting to UDP", args.addr, args.port)
+                log("broadcasting to UDP", args.addr, args.port)
                 s = UDPBroadcaster(args.addr, args.port)
             else:
-                print("listening on TCP", args.addr, args.port)
+                log("listening on TCP", args.addr, args.port)
                 s = TCPServer(args.addr, args.port)
 
-            def request_msg():
+            def request_msg(ws):
                 lat, lon = args.lat, args.lon
                 d = args.radius / 60
                 nw = lat + d, lon + d / cos(radians(lat))
@@ -405,7 +412,7 @@ if __name__ == "__main__":
                     )
                 )
 
-            request_msg()
+            request_msg(ws)
 
             seq = 0
             while True:
@@ -413,19 +420,23 @@ if __name__ == "__main__":
                     msg = ws.recv()
                     msg = json.loads(msg)
                     if "error" in msg or args.verbose > 1:
-                        print(msg, file=sys.stderr)
+                        log(msg, file=sys.stderr)
                     if "Message" in msg:
                         seq = (seq + 1) % 10
                         nmea = ais_encode(msg, seq)
                         for sentence in nmea or []:
                             if args.verbose:
-                                print(sentence)
+                                log(sentence)
                             s.serve(sentence + "\n")
-                except websocket.WebSocketTimeoutException as x:
+                except websocket.WebSocketTimeoutException:
                     pass
         except Exception as x:
-            print("ERROR", x)
+            log("ERROR", x)
             sleep(10)
         finally:
-            ws.close()
-            s.close()
+            try:
+                if ws is not None:
+                    ws.close()
+            finally:
+                if s is not None:
+                    s.close()
