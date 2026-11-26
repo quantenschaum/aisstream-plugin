@@ -4,8 +4,7 @@ aisstream.zip: aisstream
 	rm -f $@
 	zip -r $@ $<
 
-aisstream: pyproject.toml $(wildcard plugin.* *.py *.md icons/*)
-	echo $^
+aisstream: pyproject.toml $(wildcard plugin.* *.py *.*js *.css *.json *.svg *.md icons/*)
 	mkdir -p $@
 	cp -rv * $@ || true
 	rm -rf $@/__*

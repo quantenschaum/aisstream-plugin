@@ -56,6 +56,7 @@ class Plugin:
     def pluginInfo(cls):
         return {
             "description": "aisstream.io data source",
+            "version": __version__,
             "config": CONFIG,
             "data": [],
         }
